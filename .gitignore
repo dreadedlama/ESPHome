@@ -1,0 +1,13 @@
+cat <<'EOF' > .gitignore
+# ESPHome build caches & artifacts in any device subfolder
+**/.esphome/
+.esphome/
+**/build/
+*.bin
+*.elf
+*.map
+
+# OS junk
+.DS_Store
+EOF
+rm -f Atomberg/.gitignore

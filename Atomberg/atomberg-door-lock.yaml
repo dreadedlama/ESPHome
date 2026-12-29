@@ -1,0 +1,311 @@
+esphome:
+  name: atomberg-door-lock
+  friendly_name: Atomberg Door Lock
+  includes:
+    - atomberg_lock.h
+  on_boot:
+    priority: -100
+    then:
+      - lambda: |-
+          if (global_atomberg_lock == nullptr) {
+            global_atomberg_lock = new AtombergLockComponent();
+            global_atomberg_lock->set_credentials("${atomberg_master_key}", "${atomberg_lock_salt}");
+            global_atomberg_lock->init(id(lock_ble_client));
+            global_atomberg_lock->last_event_sensor = id(atomberg_last_event);
+            global_atomberg_lock->cred_type_sensor = id(atomberg_cred_type);
+            global_atomberg_lock->slot_id_sensor = id(atomberg_slot_id);
+            global_atomberg_lock->pin_code_sensor = id(atomberg_pin_code);
+            global_atomberg_lock->last_time_sensor = id(atomberg_last_ts);
+            global_atomberg_lock->epoch_time_sensor = id(atomberg_last_epoch);
+            global_atomberg_lock->battery_sensor = id(atomberg_battery);
+            global_atomberg_lock->connected_sensor = id(atomberg_ble_connected);
+            global_atomberg_lock->register_component_now();
+          }
+
+substitutions:
+  atomberg_master_key: !secret atomberg_master_key
+  atomberg_lock_salt: !secret atomberg_lock_salt
+
+esp32:
+  board: esp32-c6-devkitc-1
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      CONFIG_BTDM_CTRL_BLE_MAX_CONN: "2"
+      CONFIG_BT_ACL_CONNECTIONS: "2"
+      CONFIG_BT_GATTC_NOTIF_REG_MAX: "4"
+
+logger:
+  level: INFO
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  power_save_mode: light
+
+  ap:
+    ssid: "Atomberg-Door-Lock"
+    password: !secret ap_password
+
+captive_portal:
+
+# ==================================================
+# DEDICATED BLUETOOTH PROXY & TUNED BLE TRACKER
+# ==================================================
+
+bluetooth_proxy:
+  active: true
+  connection_slots: 1
+  cache_services: true
+
+esp32_ble_tracker:
+  scan_parameters:
+    interval: 160ms
+    window: 80ms
+    active: true
+    continuous: true
+
+  on_ble_advertise:
+    - mac_address:
+        - !secret atomberg_lock_mac
+      then:
+        - lambda: |-
+            // 0. Hard blocks: Disabled by switch, HA interacting, or already active
+            if (!id(atomberg_auto_connect).state) return;
+            if (id(ha_interaction_in_progress)) return;
+            if (global_in_active_mode) return;
+
+            static uint32_t last_seen = 0;
+            static uint8_t fast_count = 0;
+            static uint8_t slow_count = 0;
+            uint32_t now = millis();
+
+            if (last_seen == 0) {
+              last_seen = now;
+              return;
+            }
+
+            uint32_t interval = now - last_seen;
+            last_seen = now;
+
+            if (interval > 5000) {
+              fast_count = 0;
+              return;
+            }
+
+            // Fast Advertising (< 230ms): Physical touch/interaction underway
+            if (interval < 230) {
+              slow_count = 0;
+              if (id(lock_ble_client)->state() == esp32_ble_tracker::ClientState::IDLE) {
+                global_in_active_mode = true;
+                ESP_LOGW("tracker", ">>> Physical touch detected (%lu ms). Connecting immediately...", (unsigned long)interval);
+                id(lock_ble_client)->set_enabled(true);
+                id(lock_ble_client)->connect();
+              }
+            }
+            // Slow Advertising (> 800ms): Lock went back to sleep
+            else if (interval > 800) {
+              slow_count++;
+              if (global_in_active_mode && slow_count >= 3) {
+                global_in_active_mode = false;
+                ESP_LOGI("tracker", ">>> Lock idle (%lu ms). Disconnecting local BLE client.", (unsigned long)interval);
+                id(lock_ble_client)->disconnect();
+                id(lock_ble_client)->set_enabled(false);
+              }
+            }
+
+ble_client:
+  - mac_address: !secret atomberg_lock_mac
+    id: lock_ble_client
+    auto_connect: false
+
+# ==================================================
+# CONTROLS (SWITCHES)
+# ==================================================
+
+switch:
+  - platform: template
+    name: "Atomberg Auto Connect"
+    id: atomberg_auto_connect
+    icon: "mdi:bluetooth-connect"
+    optimistic: true
+    restore_mode: ALWAYS_ON
+    turn_off_action:
+      - lambda: |-
+          if (global_in_active_mode || id(lock_ble_client)->state() != esp32_ble_tracker::ClientState::IDLE) {
+            ESP_LOGI("control", "Auto-connect disabled. Dropping active connection...");
+            global_in_active_mode = false;
+            id(lock_ble_client)->disconnect();
+            id(lock_ble_client)->set_enabled(false);
+          }
+
+# ==================================================
+# HA INTENT ARBITRATION & COOLDOWN
+# ==================================================
+
+globals:
+  - id: ha_interaction_in_progress
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+script:
+  - id: yield_to_ha
+    mode: restart
+    then:
+      - lambda: |-
+          id(ha_interaction_in_progress) = true;
+          global_in_active_mode = true;
+          ESP_LOGW("arbitration", "HA initiated action! Releasing BLE slot for proxy...");
+          id(lock_ble_client)->disconnect();
+          id(lock_ble_client)->set_enabled(false);
+      - delay: 20s
+      - lambda: |-
+          id(ha_interaction_in_progress) = false;
+          global_in_active_mode = false;
+          ESP_LOGI("arbitration", "HA action cooldown expired. Resuming local monitoring.");
+
+text_sensor:
+  # Home Assistant Tracked Entities
+  - platform: homeassistant
+    id: ha_main_door_lock
+    entity_id: !secret ha_lock_entity
+    internal: true
+    on_value:
+      then:
+        - script.execute: yield_to_ha
+
+  - platform: homeassistant
+    id: ha_fetch_logs_btn
+    entity_id: !secret ha_fetch_logs_entity
+    internal: true
+    on_value:
+      then:
+        - script.execute: yield_to_ha
+
+  - platform: homeassistant
+    id: ha_get_battery_btn
+    entity_id: !secret ha_get_battery_entity
+    internal: true
+    on_value:
+      then:
+        - script.execute: yield_to_ha
+
+  # Atomberg Sensors
+  - platform: template
+    name: "Atomberg Lock Last Event"
+    id: atomberg_last_event
+    icon: "mdi:lock-alert"
+
+  - platform: template
+    name: "Atomberg Lock Credential Type"
+    id: atomberg_cred_type
+    icon: "mdi:key-outline"
+
+  - platform: template
+    name: "Atomberg Lock Slot ID"
+    id: atomberg_slot_id
+    icon: "mdi:numeric"
+    on_value:
+      then:
+        - component.update: atomberg_lock_user
+
+  - platform: template
+    name: "Atomberg Lock Keypad PIN"
+    id: atomberg_pin_code
+    icon: "mdi:form-textbox-password"
+
+  - platform: template
+    name: "Atomberg Lock Last Timestamp"
+    id: atomberg_last_ts
+    icon: "mdi:clock-outline"
+
+  - platform: template
+    name: "Atomberg Lock User"
+    id: atomberg_lock_user
+    icon: "mdi:account-lock"
+    update_interval: never
+    lambda: |-
+      const std::string &slot_str = id(atomberg_slot_id).state;
+      const std::string &cred_str = id(atomberg_cred_type).state;
+
+      if (slot_str.empty() || slot_str == "0") {
+        if (cred_str == "Atomberg App") return std::string("Atomberg App");
+        if (cred_str == "Physical Thumbturn") return std::string("Manual Thumbturn");
+        if (cred_str == "System Auto-Lock") return std::string("Auto-Lock");
+        if (cred_str == "Unregistered Fingerprint") return std::string("Unregistered Finger");
+        if (cred_str == "Wrong Keypad PIN") return std::string("Wrong PIN Entered");
+        return std::string("None");
+      }
+
+      const std::string &json_str = id(slot_mappings_json).state;
+      std::string key = "\"" + slot_str + "\":\"";
+      size_t pos = json_str.find(key);
+
+      if (pos != std::string::npos) {
+        size_t start = pos + key.length();
+        size_t end = json_str.find("\"", start);
+        if (end != std::string::npos) {
+          return json_str.substr(start, end - start);
+        }
+      }
+
+      return std::string("Unknown");
+
+# ==================================================
+# RUNTIME EDITABLE SLOT MAPPINGS (JSON FORMAT)
+# ==================================================
+
+text:
+  - platform: template
+    name: "Slot Mappings JSON"
+    id: slot_mappings_json
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: '{"11":"Master Pin","13":"NFC Card 1","14":"User 1","17":"Left Thumb","18":"NFC Card 2","20":"Right Thumb"}'
+    icon: "mdi:code-json"
+    on_value:
+      then:
+        - component.update: atomberg_lock_user
+
+# ==================================================
+# HOME ASSISTANT ENTITIES
+# ==================================================
+
+binary_sensor:
+  - platform: template
+    name: "Atomberg Lock BLE Connected"
+    id: atomberg_ble_connected
+    device_class: connectivity
+
+sensor:
+  - platform: template
+    name: "Atomberg Lock Battery"
+    id: atomberg_battery
+    unit_of_measurement: "%"
+    device_class: battery
+    accuracy_decimals: 0
+
+  - platform: template
+    name: "Atomberg Lock Last Epoch"
+    id: atomberg_last_epoch
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+# ==================================================
+# RESTART
+# ==================================================
+
+button:
+  - platform: restart
+    name: "Restart Atomberg Door Lock"
+    entity_category: diagnostic
